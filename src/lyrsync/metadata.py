@@ -32,7 +32,10 @@ def _first_tag_value(tags: Any, keys: tuple[str, ...], default: str = "") -> str
     if not tags:
         return default
     for key in keys:
-        value = tags.get(key)
+        try:
+            value = tags.get(key)
+        except (KeyError, ValueError, TypeError):
+            continue
         if value is None:
             continue
         if isinstance(value, (list, tuple)):
@@ -132,6 +135,44 @@ def compute_audio_hash(
     raise ValueError(f"Unsupported hash mode: {mode!r}")
 
 
+def _ffprobe_duration_ms(file_path: Path) -> int:
+    """Return track duration in milliseconds using ffprobe when mutagen fails."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(file_path),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10.0,
+        ).strip()
+        if out:
+            return int(round(float(out) * 1000))
+    except Exception:
+        return 0
+    return 0
+
+
+def _parse_artist_title_from_stem(stem: str) -> tuple[str, str]:
+    """Best-effort parse of 'NN - Artist - Title' or 'Artist - Title' filenames."""
+    parts = [p.strip() for p in stem.split(" - ") if p.strip()]
+    if len(parts) >= 3 and parts[0].isdigit():
+        return parts[1], " - ".join(parts[2:])
+    if len(parts) >= 2:
+        return parts[0], " - ".join(parts[1:])
+    return "", stem
+
+
 def extract_metadata(file_path: Path, *, hash_mode: HashMode = "fast") -> TrackMetadata:
     """Read audio tags and duration via mutagen and compute a deterministic audio hash."""
     resolved = file_path.expanduser().resolve()
@@ -140,6 +181,7 @@ def extract_metadata(file_path: Path, *, hash_mode: HashMode = "fast") -> TrackM
 
     tags = None
     info = None
+    mutagen_failed = False
     try:
         audio = MutagenFile(resolved, easy=True)
         tags = getattr(audio, "tags", None) if audio is not None else None
@@ -151,15 +193,21 @@ def extract_metadata(file_path: Path, *, hash_mode: HashMode = "fast") -> TrackM
             tags = getattr(raw_audio, "tags", None) if raw_audio is not None else None
             if info is None and raw_audio is not None:
                 info = getattr(raw_audio, "info", None)
-    except MutagenError as exc:
+    except (MutagenError, ValueError) as exc:
+        mutagen_failed = True
         logger.warning("Failed to parse tags with mutagen for %s: %s", resolved, exc)
 
-    title = _first_tag_value(tags, ("title", "TIT2", "\xa9nam"), default=resolved.stem)
-    artist = _first_tag_value(tags, ("artist", "TPE1", "albumartist", "\xa9ART"), default="")
+    fallback_artist, fallback_title = _parse_artist_title_from_stem(resolved.stem)
+    title = _first_tag_value(tags, ("title", "TIT2", "\xa9nam"), default=fallback_title)
+    artist = _first_tag_value(
+        tags, ("artist", "TPE1", "albumartist", "\xa9ART"), default=fallback_artist
+    )
     album = _first_tag_value(tags, ("album", "TALB", "\xa9alb"), default="")
 
     length_s = float(getattr(info, "length", 0.0) or 0.0)
     duration_ms = int(round(length_s * 1000))
+    if duration_ms <= 0 and mutagen_failed:
+        duration_ms = _ffprobe_duration_ms(resolved)
 
     audio_hash = compute_audio_hash(
         resolved,
