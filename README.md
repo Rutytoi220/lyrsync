@@ -113,7 +113,8 @@ docker compose up -d
 - Optional ML dependencies (`demucs`, `torch`, `torchaudio`, `ctc-forced-aligner`, `faster-whisper`) are imported lazily and raise clear installation instructions when absent.
 - `--embed` is currently a disabled-by-default stub planned for embedded lyrics tag writing (`SYLT` / `USLT` / Vorbis comments).
 - `--hash-mode pcm` requires `ffmpeg` on `PATH`.
-- Planned: pluggable `stable-ts` / `whisperx` aligner adapters, richer per-language romanization controls, and an optional web UI for reviewing `needs_review` tracks.
+- PyTorch 2.16 removed `torch.jit.load`, so standalone Silero VAD gating for forced alignment is currently skipped and needs an ONNX migration (`faster-whisper`'s built-in ONNX VAD still runs for ASR fallback).
+- Planned: ONNX Silero VAD migration, pluggable `stable-ts` / `whisperx` aligner adapters, richer per-language romanization controls, and an optional web UI for reviewing `needs_review` tracks.
 
 ## License
 

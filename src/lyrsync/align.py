@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from lyrsync.models import LineTiming, LyricsDocument, VocalSegment, WordTiming
-from lyrsync.separate import MissingMLDependencyError, select_device
+from lyrsync.separate import MissingMLDependencyError, release_cuda_memory, select_device
 
 logger = logging.getLogger(__name__)
 
@@ -250,18 +250,24 @@ class CTCForcedAligner(Aligner):
             ) from exc
 
         model, tokenizer = load_alignment_model(self.device)
-        waveform = load_audio(str(audio_path), model.dtype, model.device)
-        emissions, stride = generate_emissions(model, waveform)
+        waveform = None
+        emissions = None
+        try:
+            waveform = load_audio(str(audio_path), model.dtype, model.device)
+            emissions, stride = generate_emissions(model, waveform)
 
-        full_text = " ".join(line for line in lines if line.strip())
-        tokens_starred, text_starred = preprocess_text(
-            full_text,
-            romanize=True,
-            language=language,
-        )
-        segments, scores, blank_token = get_alignments(emissions, tokens_starred, tokenizer)
-        spans = get_spans(tokens_starred, segments, blank_token)
-        word_timestamps = postprocess_results(text_starred, spans, stride, scores)
+            full_text = " ".join(line for line in lines if line.strip())
+            tokens_starred, text_starred = preprocess_text(
+                full_text,
+                romanize=True,
+                language=language,
+            )
+            segments, scores, blank_token = get_alignments(emissions, tokens_starred, tokenizer)
+            spans = get_spans(tokens_starred, segments, blank_token)
+            word_timestamps = postprocess_results(text_starred, spans, stride, scores)
+        finally:
+            del emissions, waveform, model, tokenizer
+            release_cuda_memory()
 
         timed_words: list[WordTiming] = [
             WordTiming(
@@ -329,41 +335,71 @@ class FasterWhisperFallback(ASRTranscriber):
 
         compute_type = "float16" if self.device == "cuda" else "int8"
         model = WhisperModel(self.model_size, device=self.device, compute_type=compute_type)
-        segments, info = model.transcribe(
-            str(audio_path),
-            language=language,
-            word_timestamps=True,
-            vad_filter=True,
-        )
         lines: list[LineTiming] = []
-        for seg in segments:
-            words: list[WordTiming] = []
-            for w in seg.words or []:
-                words.append(
-                    WordTiming(
-                        text=w.word.strip(),
-                        start_s=float(w.start),
-                        end_s=float(w.end),
-                        confidence=float(w.probability) if w.probability is not None else None,
+        detected_language = language
+        audio_input: str | object = str(audio_path)
+        try:
+            # Decode via numpy/torchaudio/soundfile to bypass PyAV API changes
+            # (e.g. faster-whisper passing deprecated metadata_errors to av.open).
+            import numpy as np  # type: ignore[import-not-found]
+            import soundfile as sf  # type: ignore[import-not-found]
+
+            data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+            mono = data.mean(axis=1)
+            if sr != 16000:
+                import torch  # type: ignore[import-not-found]
+                import torchaudio  # type: ignore[import-not-found]
+
+                tensor = torch.from_numpy(mono).unsqueeze(0)
+                mono = (
+                    torchaudio.functional.resample(tensor, sr, 16000)
+                    .squeeze(0)
+                    .numpy()
+                    .astype(np.float32)
+                )
+            audio_input = mono
+        except Exception as exc:
+            logger.debug("Falling back to path input for faster-whisper (%s)", exc)
+
+        try:
+            segments, info = model.transcribe(
+                audio_input,  # type: ignore[arg-type]
+                language=language,
+                word_timestamps=True,
+                vad_filter=True,
+            )
+            detected_language = getattr(info, "language", language)
+            for seg in segments:
+                words: list[WordTiming] = []
+                for w in seg.words or []:
+                    words.append(
+                        WordTiming(
+                            text=w.word.strip(),
+                            start_s=float(w.start),
+                            end_s=float(w.end),
+                            confidence=float(w.probability) if w.probability is not None else None,
+                        )
+                    )
+                text = seg.text.strip()
+                if not text:
+                    continue
+                conf_vals = [w.confidence for w in words if w.confidence is not None]
+                lines.append(
+                    LineTiming(
+                        text=text,
+                        start_s=float(seg.start),
+                        end_s=float(seg.end),
+                        words=words,
+                        confidence=sum(conf_vals) / len(conf_vals) if conf_vals else None,
                     )
                 )
-            text = seg.text.strip()
-            if not text:
-                continue
-            conf_vals = [w.confidence for w in words if w.confidence is not None]
-            lines.append(
-                LineTiming(
-                    text=text,
-                    start_s=float(seg.start),
-                    end_s=float(seg.end),
-                    words=words,
-                    confidence=sum(conf_vals) / len(conf_vals) if conf_vals else None,
-                )
-            )
+        finally:
+            del model
+            release_cuda_memory()
         return LyricsDocument(
             lines=lines,
             source="asr_fallback",
-            language=getattr(info, "language", language),
+            language=detected_language,
             title=title,
             artist=artist,
             album=album,

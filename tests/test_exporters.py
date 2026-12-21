@@ -106,3 +106,18 @@ def test_export_sidecars_no_silent_overwrite(tmp_path: Path) -> None:
     written_forced = export_sidecars(audio, doc, ["lrc"], force=True)
     assert written_forced == [lrc_path]
     assert "[00:01.25]Hello world" in lrc_path.read_text(encoding="utf-8")
+
+
+def test_export_sidecars_skips_elrc_without_word_timings(tmp_path: Path) -> None:
+    audio = tmp_path / "line_only.flac"
+    audio.write_bytes(b"fake-audio")
+    doc = LyricsDocument(
+        title="Line Only",
+        artist="Artist",
+        source="lrclib_synced",
+        lines=[LineTiming(text="Just a line", start_s=1.0, end_s=3.0, words=[])],
+    )
+
+    written = export_sidecars(audio, doc, ["lrc", "elrc"], force=True)
+    assert written == [tmp_path / "line_only.lrc"]
+    assert not (tmp_path / "line_only.elrc").exists()

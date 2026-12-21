@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import shutil
 import subprocess
+import sys
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
@@ -37,6 +39,19 @@ def select_device(requested: str = "auto") -> str:
     if mps is not None and mps.is_available():
         return "mps"
     return "cpu"
+
+
+def release_cuda_memory() -> None:
+    """Run garbage collection and release cached CUDA memory when torch is available."""
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            torch.cuda.ipc_collect()
 
 
 class VocalSeparator(ABC):
@@ -80,7 +95,7 @@ class DemucsSeparator(VocalSeparator):
         out_dir.mkdir(parents=True, exist_ok=True)
 
         cmd = [
-            demucs_bin if demucs_bin else "python3",
+            demucs_bin if demucs_bin else sys.executable,
         ]
         if not demucs_bin:
             cmd.extend(["-m", "demucs"])
@@ -98,11 +113,15 @@ class DemucsSeparator(VocalSeparator):
         )
 
         logger.info("Running Demucs (%s on %s) for %s", self.model, self.device, audio_path.name)
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Demucs failed (exit {proc.returncode}) for {audio_path}: {proc.stderr.strip()}"
-            )
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Demucs failed (exit {proc.returncode}) for {audio_path}: "
+                    f"{proc.stderr.strip()}"
+                )
+        finally:
+            release_cuda_memory()
 
         vocal_path = out_dir / self.model / audio_path.stem / "vocals.wav"
         if not vocal_path.is_file():

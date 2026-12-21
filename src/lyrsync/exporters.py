@@ -204,6 +204,11 @@ def has_existing_sidecar(audio_path: Path, formats: list[ExportFormat]) -> list[
     ]
 
 
+def has_word_timings(doc: LyricsDocument) -> bool:
+    """Return True if at least one lyric line includes word-level timings."""
+    return any(line.words for line in doc.lines)
+
+
 def export_sidecars(
     audio_path: Path,
     doc: LyricsDocument,
@@ -222,6 +227,12 @@ def export_sidecars(
 
     written: list[Path] = []
     for fmt in formats:
+        if fmt == "elrc" and not has_word_timings(doc):
+            logger.debug(
+                "Skipping .elrc export for %s: no word-level timings available.",
+                audio_path,
+            )
+            continue
         target = sidecar_path(audio_path, fmt)
         if target.exists() and not force:
             logger.info("Skipping existing sidecar (use --force to overwrite): %s", target)
