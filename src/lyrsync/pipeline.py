@@ -135,6 +135,12 @@ def process_track(
         vad_segments: list[VocalSegment] = vad_segments_override or []
 
         if doc is None:
+            if plain_lyrics is None and not config.allow_asr_fallback:
+                raise RuntimeError(
+                    "No ground-truth lyrics found locally or on LRCLIB. "
+                    "Pass --lyrics FILE or enable --allow-asr-fallback."
+                )
+
             active_separator = separator or (
                 NoOpSeparator() if config.no_separate else DemucsSeparator(device=config.device)
             )
@@ -161,7 +167,7 @@ def process_track(
                         album=meta.album,
                         duration_s=duration_s,
                     )
-                elif config.allow_asr_fallback:
+                else:
                     active_asr = asr or FasterWhisperFallback(device=config.device)
                     doc = active_asr.transcribe(
                         vocal_audio,
@@ -172,11 +178,6 @@ def process_track(
                         duration_s=duration_s,
                     )
                     warnings.append("Generated via ASR fallback; marked needs_review=true.")
-                else:
-                    raise RuntimeError(
-                        "No ground-truth lyrics found locally or on LRCLIB. "
-                        "Pass --lyrics FILE or enable --allow-asr-fallback."
-                    )
 
         report = evaluate_confidence(
             doc,
