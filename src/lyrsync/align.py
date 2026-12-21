@@ -242,6 +242,33 @@ class Aligner(ABC):
         """Align ground-truth lyric lines against the provided audio file."""
 
 
+def validate_ctc_lengths(num_frames: int, tokenized_transcript: list[int]) -> None:
+    """Validate that tokenized transcript can fit inside CTC emission frames.
+
+    Raises ValueError with a clear message instead of crashing inside PyTorch
+    forced_align when tokens are empty or exceed the available frames (including
+    mandatory blank separators between consecutive repeated tokens).
+    """
+    if not tokenized_transcript:
+        raise ValueError(
+            "Empty alignment span: transcript tokens do not match aligner vocabulary."
+        )
+    if num_frames <= 0:
+        raise ValueError("Empty alignment span: acoustic emission contains zero frames.")
+    num_repeats = sum(
+        1
+        for prev, curr in zip(tokenized_transcript, tokenized_transcript[1:], strict=False)
+        if prev == curr
+    )
+    required_frames = len(tokenized_transcript) + num_repeats
+    if required_frames > num_frames:
+        raise ValueError(
+            f"CTC length overflow: transcript requires {required_frames} frames "
+            f"(tokens={len(tokenized_transcript)}, repeats={num_repeats}) "
+            f"but audio only has {num_frames} frames."
+        )
+
+
 def compute_chunked_emissions(
     model_fn,
     waveform,
@@ -388,13 +415,19 @@ class CTCForcedAligner(Aligner):
                 for c in word
                 if c in dictionary and dictionary[c] != 0
             ]
+            num_frames = int(emission.size(1))
+            validate_ctc_lengths(num_frames, tokenized_transcript)
+
             aligned_tokens, alignment_scores = cfa.align(
                 emission.to("cpu"), tokenized_transcript, torch.device("cpu")
             )
             token_spans = F.merge_tokens(aligned_tokens[0], alignment_scores[0])
             word_spans = cfa.unflatten(token_spans, [len(word) for word in transcript])
+            if not token_spans or not word_spans or alignment_scores[0].numel() == 0:
+                raise ValueError(
+                    "Empty alignment span: transcript tokens do not match aligner vocabulary."
+                )
 
-            num_frames = int(emission.size(1))
             ratio = float(waveform.size(1)) / float(num_frames)
             # alignment_scores has shape (1, T); slice batch 0 directly instead of
             # cfa._postprocess_results() which slices the batch dim and returns 0.0.
@@ -403,6 +436,10 @@ class CTCForcedAligner(Aligner):
 
             word_timestamps = []
             for word_text, span in zip(transcript, word_spans, strict=False):
+                if not span:
+                    raise ValueError(
+                        "Empty alignment span: transcript tokens do not match aligner vocabulary."
+                    )
                 start_frame = int(span[0].start)
                 end_frame = int(span[-1].end)
                 x0 = int(ratio * start_frame)

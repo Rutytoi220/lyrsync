@@ -4,7 +4,22 @@ from __future__ import annotations
 
 import pytest
 
-from lyrsync.align import compute_chunked_emissions
+from lyrsync.align import compute_chunked_emissions, validate_ctc_lengths
+
+
+def test_validate_ctc_lengths_empty_and_overflow() -> None:
+    with pytest.raises(ValueError, match="Empty alignment span"):
+        validate_ctc_lengths(100, [])
+
+    with pytest.raises(ValueError, match="Empty alignment span"):
+        validate_ctc_lengths(0, [1, 2, 3])
+
+    # 4 tokens with 2 consecutive repeats require 4 + 2 = 6 frames -> overflows 5 frames.
+    with pytest.raises(ValueError, match="CTC length overflow"):
+        validate_ctc_lengths(5, [1, 1, 2, 2])
+
+    # Exactly fits 6 frames.
+    validate_ctc_lengths(6, [1, 1, 2, 2])
 
 
 def test_compute_chunked_emissions_trims_overlap_and_stitches() -> None:
