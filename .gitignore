@@ -1,0 +1,80 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+
+# Testing / linting / typing caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ML model caches & weights
+.cache/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+huggingface/
+torch/
+
+# Audio files & generated lyric sidecars
+*.flac
+*.mp3
+*.m4a
+*.mp4
+*.ogg
+*.opus
+*.wav
+*.aac
+*.wv
+*.ape
+*.lrc
+*.elrc
+*.ttml
+*.needs_review
+
+# SQLite state databases & reports
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+report.json
+
+# Temporary stem / work directories
+lyrsync-*/
+separated/
+stems/
+tmp/
+
+# Environment & secrets
+.env
+.env.*
+
+# IDE / OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

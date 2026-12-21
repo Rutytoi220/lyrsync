@@ -1,0 +1,32 @@
+services:
+  lyrsync:
+    build:
+      context: .
+      args:
+        # Set to "true" to include Demucs, torch, ctc-forced-aligner, and faster-whisper.
+        INSTALL_ML: "false"
+    container_name: lyrsync
+    restart: unless-stopped
+    volumes:
+      - /path/to/your/music:/music
+      - lyrsync-data:/data
+    command:
+      - scan
+      - /music
+      - --watch
+      - --formats
+      - lrc,elrc
+      - --prefer-lrclib
+      - --db
+      - /data/state.db
+    # Uncomment for NVIDIA GPU acceleration (requires nvidia-container-toolkit and INSTALL_ML=true):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+volumes:
+  lyrsync-data:
