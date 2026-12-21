@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
+import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -21,6 +23,27 @@ def _normalize_token(token: str) -> str:
     return re.sub(r"[^\w']+", "", token.lower())
 
 
+def _load_mono_16k(audio_path: Path):
+    """Decode audio to a 16 kHz mono float32 numpy array via soundfile + torchaudio."""
+    import numpy as np  # type: ignore[import-not-found]
+    import soundfile as sf  # type: ignore[import-not-found]
+
+    data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    mono = data.mean(axis=1)
+    if sr != 16000:
+        import torch  # type: ignore[import-not-found]
+        import torchaudio  # type: ignore[import-not-found]
+
+        tensor = torch.from_numpy(mono).unsqueeze(0)
+        mono = (
+            torchaudio.functional.resample(tensor, sr, 16000)
+            .squeeze(0)
+            .numpy()
+            .astype(np.float32)
+        )
+    return mono
+
+
 def detect_vad_segments(
     audio_path: Path,
     *,
@@ -28,49 +51,42 @@ def detect_vad_segments(
     min_speech_duration_s: float = 0.25,
     min_silence_duration_s: float = 0.4,
 ) -> list[VocalSegment]:
-    """Detect vocal activity intervals using torchaudio/silero-vad when available.
+    """Detect vocal activity intervals via ONNX Silero VAD (bundled with faster-whisper).
 
-    Returns an empty list when optional VAD dependencies are not installed so
-    callers can gracefully degrade while logging a debug message.
+    Works on PyTorch 2.16+ without torch.jit.load. Returns an empty list with a
+    warning if ONNX VAD dependencies are unavailable.
     """
     try:
-        import torch  # type: ignore[import-not-found]
-        import torchaudio  # type: ignore[import-not-found]
+        from faster_whisper.vad import (  # type: ignore[import-not-found]
+            VadOptions,
+            get_speech_timestamps,
+        )
     except ImportError:
-        logger.debug("torch/torchaudio not installed; skipping VAD gating for %s", audio_path.name)
+        logger.warning(
+            "ONNX Silero VAD unavailable (install faster-whisper/onnxruntime); "
+            "skipping VAD gating for %s",
+            audio_path.name,
+        )
         return []
 
     try:
-        model, utils = torch.hub.load(
-            repo_or_dir="snakers4/silero-vad",
-            model="silero_vad",
-            force_reload=False,
-            trust_repo=True,
-        )
-        get_speech_timestamps = utils[0]
-        waveform, sample_rate = torchaudio.load(str(audio_path))
-        if waveform.shape[0] > 1:
-            waveform = waveform.mean(dim=0, keepdim=True)
-        if sample_rate != 16000:
-            waveform = torchaudio.functional.resample(waveform, sample_rate, 16000)
-            sample_rate = 16000
-        model.to(device)
-        timestamps = get_speech_timestamps(
-            waveform.squeeze(0).to(device),
-            model,
-            sampling_rate=sample_rate,
+        mono = _load_mono_16k(audio_path)
+        vad_opts = VadOptions(
             min_speech_duration_ms=int(min_speech_duration_s * 1000),
             min_silence_duration_ms=int(min_silence_duration_s * 1000),
         )
+        timestamps = get_speech_timestamps(mono, vad_options=vad_opts, sampling_rate=16000)
         return [
             VocalSegment(
-                start_s=float(ts["start"]) / sample_rate,
-                end_s=float(ts["end"]) / sample_rate,
+                start_s=float(ts["start"]) / 16000.0,
+                end_s=float(ts["end"]) / 16000.0,
             )
             for ts in timestamps
         ]
-    except Exception as exc:  # pragma: no cover - optional runtime model download
-        logger.warning("VAD failed for %s (%s); continuing without VAD gating.", audio_path, exc)
+    except Exception as exc:  # pragma: no cover - runtime decode/onnx error
+        logger.warning(
+            "ONNX VAD failed for %s (%s); continuing without VAD gating.", audio_path, exc
+        )
         return []
 
 
@@ -80,14 +96,16 @@ def apply_vad_gating(
     *,
     max_word_duration_s: float = 4.0,
 ) -> LyricsDocument:
-    """Clamp word/line ends that stretch across long silent instrumental breaks."""
+    """Clamp word/line ends that stretch across long silent instrumental breaks.
+
+    Preserves monotonic word and line timestamps after clamping.
+    """
     if not vad_segments:
         return doc
 
     ordered_vad = sorted(vad_segments, key=lambda s: s.start_s)
 
     def clamp_end(start_s: float, end_s: float) -> float:
-        # Find the VAD segment containing or immediately preceding start_s.
         for seg in ordered_vad:
             if seg.start_s <= start_s <= seg.end_s:
                 if end_s > seg.end_s + 0.5:
@@ -96,16 +114,20 @@ def apply_vad_gating(
         return min(end_s, start_s + max_word_duration_s)
 
     gated_lines: list[LineTiming] = []
+    prev_word_end = 0.0
     for line in doc.lines:
         gated_words: list[WordTiming] = []
         for word in line.words:
-            clamped_end = clamp_end(word.start_s, word.end_s)
-            clamped_end = min(clamped_end, word.start_s + max_word_duration_s)
+            start_s = max(word.start_s, prev_word_end)
+            clamped_end = clamp_end(start_s, max(start_s, word.end_s))
+            clamped_end = min(clamped_end, start_s + max_word_duration_s)
+            end_s = max(start_s, clamped_end)
+            prev_word_end = end_s
             gated_words.append(
                 WordTiming(
                     text=word.text,
-                    start_s=word.start_s,
-                    end_s=max(word.start_s, clamped_end),
+                    start_s=start_s,
+                    end_s=end_s,
                     confidence=word.confidence,
                 )
             )
@@ -114,8 +136,9 @@ def apply_vad_gating(
             line_start = gated_words[0].start_s
             line_end = max(w.end_s for w in gated_words)
         else:
-            line_start = line.start_s
-            line_end = max(line.start_s, clamp_end(line.start_s, line.end_s))
+            line_start = max(line.start_s, prev_word_end)
+            line_end = max(line_start, clamp_end(line_start, max(line_start, line.end_s)))
+            prev_word_end = line_end
 
         gated_lines.append(
             LineTiming(
@@ -214,12 +237,74 @@ class Aligner(ABC):
         """Align ground-truth lyric lines against the provided audio file."""
 
 
-class CTCForcedAligner(Aligner):
-    """Primary wav2vec2 forced aligner backed by ctc-forced-aligner."""
+def compute_chunked_emissions(
+    model_fn,
+    waveform,
+    *,
+    sample_rate: int = 16000,
+    window_s: float = 30.0,
+    context_s: float = 2.0,
+    device: str = "cpu",
+):
+    """Run acoustic emission inference in overlapping windows and stitch on CPU.
 
-    def __init__(self, *, device: str = "auto", model_name: str | None = None) -> None:
+    `model_fn` accepts a tensor of shape `(1, num_samples)` on `device` and returns
+    `(emissions, ...)` or `emissions` of shape `(1, num_frames, vocab_size)`.
+    Overlap context frames on both sides of each window are trimmed before concatenation
+    so VRAM stays bounded even on 6-10 minute live tracks.
+    """
+    import torch  # type: ignore[import-not-found]
+
+    total_samples = int(waveform.shape[-1])
+    if total_samples == 0:
+        raise ValueError("Cannot compute emissions for an empty waveform.")
+
+    window_samples = int(round(window_s * sample_rate))
+    context_samples = int(round(context_s * sample_rate))
+
+    chunks = []
+    start = 0
+    while start < total_samples:
+        end = min(total_samples, start + window_samples)
+        ctx_start = max(0, start - context_samples)
+        ctx_end = min(total_samples, end + context_samples)
+
+        chunk_wave = waveform[:, ctx_start:ctx_end].to(device)
+        with torch.inference_mode():
+            out = model_fn(chunk_wave)
+        chunk_em = out[0] if isinstance(out, tuple) else out
+        chunk_em = chunk_em.detach().cpu()
+
+        chunk_len = ctx_end - ctx_start
+        num_frames = int(chunk_em.shape[1])
+        # Map sample boundaries proportionally onto emission frames.
+        trim_left = int(round((start - ctx_start) / chunk_len * num_frames))
+        trim_right = int(round((ctx_end - end) / chunk_len * num_frames))
+        keep_end = num_frames - trim_right if trim_right > 0 else num_frames
+        if keep_end > trim_left:
+            chunks.append(chunk_em[:, trim_left:keep_end, :])
+
+        del chunk_wave, out, chunk_em
+        start = end
+
+    return torch.cat(chunks, dim=1)
+
+
+class CTCForcedAligner(Aligner):
+    """Primary wav2vec2/MMS_FA forced aligner with chunked GPU emission inference."""
+
+    def __init__(
+        self,
+        *,
+        device: str = "auto",
+        model_name: str | None = None,
+        window_s: float = 30.0,
+        context_s: float = 2.0,
+    ) -> None:
         self.device = select_device(device)
         self.model_name = model_name
+        self.window_s = window_s
+        self.context_s = context_s
 
     def align(
         self,
@@ -234,52 +319,111 @@ class CTCForcedAligner(Aligner):
         duration_s: float | None = None,
     ) -> LyricsDocument:
         try:
-            from ctc_forced_aligner import (  # type: ignore[import-not-found]
-                generate_emissions,
-                get_alignments,
-                get_spans,
-                load_alignment_model,
-                load_audio,
-                postprocess_results,
-                preprocess_text,
-            )
+            import ctc_forced_aligner as cfa  # type: ignore[import-not-found]
+            import torch  # type: ignore[import-not-found]
+            import torchaudio  # type: ignore[import-not-found]
+            import torchaudio.functional as F  # type: ignore[import-not-found]
         except ImportError as exc:
             raise MissingMLDependencyError(
                 "ctc-forced-aligner is not installed. Install ML extras with "
                 "`pip install 'lyrsync[ml]'`."
             ) from exc
 
-        model, tokenizer = load_alignment_model(self.device)
-        waveform = None
-        emissions = None
-        try:
-            waveform = load_audio(str(audio_path), model.dtype, model.device)
-            emissions, stride = generate_emissions(model, waveform)
-
-            full_text = " ".join(line for line in lines if line.strip())
-            tokens_starred, text_starred = preprocess_text(
-                full_text,
-                romanize=True,
-                language=language,
+        if not hasattr(cfa, "align") or not hasattr(cfa, "load_transcript"):
+            raise RuntimeError(
+                "Unsupported ctc-forced-aligner version: expected align() and load_transcript()."
             )
-            segments, scores, blank_token = get_alignments(emissions, tokens_starred, tokenizer)
-            spans = get_spans(tokens_starred, segments, blank_token)
-            word_timestamps = postprocess_results(text_starred, spans, stride, scores)
-        finally:
-            del emissions, waveform, model, tokenizer
+
+        clean_lines = [line.strip() for line in lines if line.strip()]
+        model = None
+        emission = None
+        waveform = None
+        transcript_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", encoding="utf-8", delete=False
+            ) as tmp:
+                tmp.write("\n".join(clean_lines) + "\n")
+                transcript_path = Path(tmp.name)
+
+            waveform = cfa.load_audio(str(audio_path), ret_type="torch")
+            if waveform.ndim == 1:
+                waveform = waveform.unsqueeze(0)
+
+            model_type = self.model_name or "MMS_FA"
+            if model_type == "MMS_FA":
+                bundle = torchaudio.pipelines.MMS_FA
+                dictionary = bundle.get_dict(star=None)
+                transcript, _ = cfa.load_transcript(str(transcript_path), dictionary)
+                model = bundle.get_model(with_star=False).to(self.device)
+            else:
+                bundle = getattr(torchaudio.pipelines, model_type)
+                labels = bundle.get_labels()
+                dictionary = {char.lower(): idx for idx, char in enumerate(labels)}
+                transcript, _ = cfa.load_transcript(str(transcript_path), dictionary)
+                model = bundle.get_model().to(self.device)
+
+            model.eval()
+            emission = compute_chunked_emissions(
+                model,
+                waveform,
+                sample_rate=bundle.sample_rate,
+                window_s=self.window_s,
+                context_s=self.context_s,
+                device=self.device,
+            )
+            # Free acoustic model VRAM before running CTC forced alignment on CPU.
+            del model
+            model = None
             release_cuda_memory()
 
-        timed_words: list[WordTiming] = [
-            WordTiming(
-                text=str(item["text"]),
-                start_s=float(item["start"]),
-                end_s=float(item["end"]),
-                confidence=float(item["score"]) if "score" in item else None,
+            tokenized_transcript = [
+                dictionary[c]
+                for word in transcript
+                for c in word
+                if c in dictionary and dictionary[c] != 0
+            ]
+            aligned_tokens, alignment_scores = cfa.align(
+                emission.to("cpu"), tokenized_transcript, torch.device("cpu")
             )
-            for item in word_timestamps
-        ]
+            token_spans = F.merge_tokens(aligned_tokens[0], alignment_scores[0])
+            word_spans = cfa.unflatten(token_spans, [len(word) for word in transcript])
+            word_timestamps = cfa._postprocess_results(
+                transcript,
+                word_spans,
+                waveform,
+                emission.size(1),
+                bundle.sample_rate,
+                alignment_scores,
+            )
+        finally:
+            if transcript_path is not None and transcript_path.exists():
+                transcript_path.unlink(missing_ok=True)
+            del emission, waveform, model
+            release_cuda_memory()
+
+        timed_words: list[WordTiming] = []
+        for item in word_timestamps:
+            text = str(item["text"])
+            raw_score = item.get("score")
+            conf: float | None = None
+            if raw_score is not None:
+                val = float(raw_score)
+                # torchaudio forced_align returns summed log-probabilities (<= 0).
+                if val <= 0.0:
+                    conf = max(0.0, min(1.0, math.exp(val / max(1, len(text)))))
+                else:
+                    conf = max(0.0, min(1.0, val))
+            timed_words.append(
+                WordTiming(
+                    text=text,
+                    start_s=float(item["start"]),
+                    end_s=float(item["end"]),
+                    confidence=conf,
+                )
+            )
         doc = _group_words_into_lines(
-            lines,
+            clean_lines,
             timed_words,
             title=title,
             artist=artist,
@@ -339,25 +483,7 @@ class FasterWhisperFallback(ASRTranscriber):
         detected_language = language
         audio_input: str | object = str(audio_path)
         try:
-            # Decode via numpy/torchaudio/soundfile to bypass PyAV API changes
-            # (e.g. faster-whisper passing deprecated metadata_errors to av.open).
-            import numpy as np  # type: ignore[import-not-found]
-            import soundfile as sf  # type: ignore[import-not-found]
-
-            data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
-            mono = data.mean(axis=1)
-            if sr != 16000:
-                import torch  # type: ignore[import-not-found]
-                import torchaudio  # type: ignore[import-not-found]
-
-                tensor = torch.from_numpy(mono).unsqueeze(0)
-                mono = (
-                    torchaudio.functional.resample(tensor, sr, 16000)
-                    .squeeze(0)
-                    .numpy()
-                    .astype(np.float32)
-                )
-            audio_input = mono
+            audio_input = _load_mono_16k(audio_path)
         except Exception as exc:
             logger.debug("Falling back to path input for faster-whisper (%s)", exc)
 
