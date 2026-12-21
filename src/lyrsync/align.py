@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import re
 import tempfile
 from abc import ABC, abstractmethod
@@ -196,7 +195,13 @@ def _group_words_into_lines(
         if not matched:
             continue
         scores = [w.confidence for w in matched if w.confidence is not None]
-        line_conf = sum(scores) / len(scores) if scores else None
+        if scores:
+            mean_score = sum(scores) / len(scores)
+            min_score = min(scores)
+            # Min-aware line confidence so a single loose word pulls the score down.
+            line_conf = 0.7 * mean_score + 0.3 * min_score
+        else:
+            line_conf = None
         lines.append(
             LineTiming(
                 text=display_line,
@@ -388,14 +393,32 @@ class CTCForcedAligner(Aligner):
             )
             token_spans = F.merge_tokens(aligned_tokens[0], alignment_scores[0])
             word_spans = cfa.unflatten(token_spans, [len(word) for word in transcript])
-            word_timestamps = cfa._postprocess_results(
-                transcript,
-                word_spans,
-                waveform,
-                emission.size(1),
-                bundle.sample_rate,
-                alignment_scores,
-            )
+
+            num_frames = int(emission.size(1))
+            ratio = float(waveform.size(1)) / float(num_frames)
+            # alignment_scores has shape (1, T); slice batch 0 directly instead of
+            # cfa._postprocess_results() which slices the batch dim and returns 0.0.
+            frame_scores_1d = alignment_scores[0].detach().cpu()
+            frame_probs_1d = torch.exp(frame_scores_1d.clamp(max=0.0))
+
+            word_timestamps = []
+            for word_text, span in zip(transcript, word_spans, strict=False):
+                start_frame = int(span[0].start)
+                end_frame = int(span[-1].end)
+                x0 = int(ratio * start_frame)
+                x1 = int(ratio * end_frame)
+                if end_frame > start_frame:
+                    word_conf = float(frame_probs_1d[start_frame:end_frame].mean().item())
+                else:
+                    word_conf = float(frame_probs_1d[start_frame].item())
+                word_timestamps.append(
+                    {
+                        "start": x0 / bundle.sample_rate,
+                        "end": x1 / bundle.sample_rate,
+                        "text": word_text,
+                        "score": max(0.0, min(1.0, word_conf)),
+                    }
+                )
         finally:
             if transcript_path is not None and transcript_path.exists():
                 transcript_path.unlink(missing_ok=True)
@@ -408,12 +431,7 @@ class CTCForcedAligner(Aligner):
             raw_score = item.get("score")
             conf: float | None = None
             if raw_score is not None:
-                val = float(raw_score)
-                # torchaudio forced_align returns summed log-probabilities (<= 0).
-                if val <= 0.0:
-                    conf = max(0.0, min(1.0, math.exp(val / max(1, len(text)))))
-                else:
-                    conf = max(0.0, min(1.0, val))
+                conf = max(0.0, min(1.0, float(raw_score)))
             timed_words.append(
                 WordTiming(
                     text=text,
